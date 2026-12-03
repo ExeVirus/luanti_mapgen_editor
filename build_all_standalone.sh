@@ -403,8 +403,8 @@ stage_emsdk() {
 
   (
     cd "$BASE_DIR/emsdk"
-    ./emsdk install 6.0.8
-    ./emsdk activate 6.0.8
+    ./emsdk install 7.0.1
+    ./emsdk activate 7.0.1
 
     local p
     for p in \
