@@ -627,6 +627,248 @@ stage_luanti() {
     mkdir -p "$BUILD_DIR/luanti"
     cd "$BUILD_DIR/luanti"
 
+    # Tiny lock-free VFS bridge so the browser UI can read/write /luanti/...
+    # safely via a dedicated pthread in volume, opfs, and memory modes.
+    cat > mapgen_bridge.cpp << 'CPP'
+#include <atomic>
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+namespace {
+
+enum Op : int {
+    OP_READ = 1,
+    OP_WRITE = 2,
+};
+
+struct BridgeReq {
+    int id;
+    int op;
+    char* path;
+    uint8_t* data;
+    size_t len;
+    BridgeReq* next;
+};
+
+std::atomic<BridgeReq*> g_head{nullptr};
+uint32_t g_wake = 0;
+std::atomic<int> g_started{0};
+pthread_t g_worker;
+
+void mkdir_p_parent(const char* path) {
+    char* tmp = strdup(path);
+    if (!tmp) return;
+    for (char* p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0777);
+            *p = '/';
+        }
+    }
+    free(tmp);
+}
+
+void send_reply(int id, int ok, uint8_t* data, size_t len, const char* err) {
+    char* err_copy = err ? strdup(err) : nullptr;
+    MAIN_THREAD_ASYNC_EM_ASM({
+        if (typeof window.__mapgenBridgeReply === 'function') {
+            window.__mapgenBridgeReply($0, $1, $2, $3, $4);
+        } else {
+            if ($2) _free($2);
+            if ($4) _free($4);
+        }
+    }, id, ok, (int)(uintptr_t)data, (int)len, (int)(uintptr_t)err_copy);
+}
+
+void handle_req(BridgeReq* req) {
+    if (req->op == OP_READ) {
+        FILE* f = fopen(req->path, "rb");
+        if (!f) {
+            int e = errno;
+            if (e == ENOENT) {
+                send_reply(req->id, 1, nullptr, 0, nullptr);
+            } else {
+                send_reply(req->id, 0, nullptr, 0, strerror(e));
+            }
+            return;
+        }
+        if (fseek(f, 0, SEEK_END) != 0) {
+            int e = errno;
+            fclose(f);
+            send_reply(req->id, 0, nullptr, 0, strerror(e));
+            return;
+        }
+        long sz = ftell(f);
+        if (sz < 0) {
+            int e = errno;
+            fclose(f);
+            send_reply(req->id, 0, nullptr, 0, strerror(e));
+            return;
+        }
+        rewind(f);
+        size_t usz = (size_t)sz;
+        uint8_t* buf = (uint8_t*)malloc(usz > 0 ? usz : 1);
+        if (!buf) {
+            fclose(f);
+            send_reply(req->id, 0, nullptr, 0, "Out of memory");
+            return;
+        }
+        size_t got = 0;
+        while (got < usz) {
+            size_t n = fread(buf + got, 1, usz - got, f);
+            if (n == 0) break;
+            got += n;
+        }
+        int ferr = ferror(f);
+        fclose(f);
+        if (ferr) {
+            free(buf);
+            send_reply(req->id, 0, nullptr, 0, "Read error");
+            return;
+        }
+        send_reply(req->id, 1, buf, got, nullptr);
+    } else if (req->op == OP_WRITE) {
+        mkdir_p_parent(req->path);
+        size_t plen = strlen(req->path);
+        char* tmp_path = (char*)malloc(plen + 5);
+        if (!tmp_path) {
+            send_reply(req->id, 0, nullptr, 0, "Out of memory");
+            return;
+        }
+        memcpy(tmp_path, req->path, plen);
+        memcpy(tmp_path + plen, ".tmp", 5);
+
+        FILE* f = fopen(tmp_path, "wb");
+        if (!f) {
+            int e = errno;
+            free(tmp_path);
+            send_reply(req->id, 0, nullptr, 0, strerror(e));
+            return;
+        }
+        size_t written = 0;
+        while (written < req->len) {
+            size_t n = fwrite(req->data + written, 1, req->len - written, f);
+            if (n == 0) break;
+            written += n;
+        }
+        int ferr = ferror(f) || (written != req->len);
+        if (fclose(f) != 0 || ferr) {
+            remove(tmp_path);
+            free(tmp_path);
+            send_reply(req->id, 0, nullptr, 0, "Write error");
+            return;
+        }
+        if (rename(tmp_path, req->path) != 0) {
+            int e = errno;
+            remove(tmp_path);
+            free(tmp_path);
+            send_reply(req->id, 0, nullptr, 0, strerror(e));
+            return;
+        }
+        free(tmp_path);
+        send_reply(req->id, 1, nullptr, 0, nullptr);
+    }
+}
+
+void* worker_main(void*) {
+    for (;;) {
+        BridgeReq* list = g_head.exchange(nullptr, std::memory_order_acq_rel);
+        if (!list) {
+            __atomic_store_n(&g_wake, 0, __ATOMIC_RELEASE);
+            list = g_head.exchange(nullptr, std::memory_order_acq_rel);
+            if (!list) {
+                emscripten_futex_wait(&g_wake, 0, 1000.0);
+                continue;
+            }
+        }
+        BridgeReq* fifo = nullptr;
+        while (list) {
+            BridgeReq* next = list->next;
+            list->next = fifo;
+            fifo = list;
+            list = next;
+        }
+        while (fifo) {
+            BridgeReq* cur = fifo;
+            fifo = fifo->next;
+            handle_req(cur);
+            free(cur->path);
+            free(cur->data);
+            free(cur);
+        }
+    }
+    return nullptr;
+}
+
+void ensure_worker() {
+    int expected = 0;
+    if (g_started.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_create(&g_worker, &attr, worker_main, nullptr);
+        pthread_attr_destroy(&attr);
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+EMSCRIPTEN_KEEPALIVE
+void mapgen_fs_read(int id, const char* path) {
+    ensure_worker();
+    BridgeReq* req = (BridgeReq*)malloc(sizeof(BridgeReq));
+    req->id = id;
+    req->op = OP_READ;
+    req->path = strdup(path ? path : "");
+    req->data = nullptr;
+    req->len = 0;
+
+    BridgeReq* old = g_head.load(std::memory_order_relaxed);
+    do {
+        req->next = old;
+    } while (!g_head.compare_exchange_weak(old, req, std::memory_order_release, std::memory_order_relaxed));
+
+    __atomic_store_n(&g_wake, 1, __ATOMIC_RELEASE);
+    emscripten_futex_wake(&g_wake, 1);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void mapgen_fs_write(int id, const char* path, const uint8_t* data, int len) {
+    ensure_worker();
+    BridgeReq* req = (BridgeReq*)malloc(sizeof(BridgeReq));
+    req->id = id;
+    req->op = OP_WRITE;
+    req->path = strdup(path ? path : "");
+    req->len = (len > 0) ? (size_t)len : 0;
+    req->data = (req->len > 0) ? (uint8_t*)malloc(req->len) : nullptr;
+    if (req->data && data) {
+        memcpy(req->data, data, req->len);
+    }
+
+    BridgeReq* old = g_head.load(std::memory_order_relaxed);
+    do {
+        req->next = old;
+    } while (!g_head.compare_exchange_weak(old, req, std::memory_order_release, std::memory_order_relaxed));
+
+    __atomic_store_n(&g_wake, 1, __ATOMIC_RELEASE);
+    emscripten_futex_wake(&g_wake, 1);
+}
+
+} // extern "C"
+CPP
+    # shellcheck disable=SC2086
+    em++ $CFLAGS $COMMON_CFLAGS -std=c++11 -c mapgen_bridge.cpp -o mapgen_bridge.o
+    local MAPGEN_BRIDGE_OBJECT="$(pwd)/mapgen_bridge.o"
+
     local EMSDK_PORTS="--use-port=zlib --use-port=libjpeg --use-port=libpng --use-port=freetype --use-port=ogg --use-port=vorbis --use-port=sqlite3"
     local EMSDK_COMPILE="-sUSE_SDL=2 $EMSDK_PORTS"
     local EMSDK_CANVAS="-sPROXY_TO_PTHREAD=1 -sOFFSCREENCANVAS_SUPPORT=1 -sJSPI"
@@ -645,10 +887,10 @@ stage_luanti() {
       CURL_CMAKE_FLAGS=(-DENABLE_CURL=OFF)
     fi
 
-    local EMSDK_LINK="$EMSDK_COMPILE $EMSDK_CANVAS $EMSDK_MODULE -sPTHREAD_POOL_SIZE=22 -s EXPORTED_RUNTIME_METHODS=ccall,cwrap -s INITIAL_MEMORY=2013265920 -sMIN_WEBGL_VERSION=2 -sUSE_WEBGL2 -sWASMFS=1 -L$INSTALL_DIR/lib -larchive -lzstd $CURL_LINK_FLAGS -lemsocket -lwebsocket.js"
+    local EMSDK_LINK="$EMSDK_COMPILE $EMSDK_CANVAS $EMSDK_MODULE $MAPGEN_BRIDGE_OBJECT -sPTHREAD_POOL_SIZE=24 -s EXPORTED_RUNTIME_METHODS=ccall,cwrap -s INITIAL_MEMORY=2013265920 -sMIN_WEBGL_VERSION=2 -sUSE_WEBGL2 -sWASMFS=1 -L$INSTALL_DIR/lib -larchive -lzstd $CURL_LINK_FLAGS -lemsocket -lwebsocket.js"
 
     export CFLAGS="$CFLAGS $EMSDK_COMPILE"
-    export CXXFLAGS="$CXXFLAGS $EMSDK_COMPILE"
+    export CXXFLAGS="$CXXFLAGS $EMSDK_COMPILE -include cstdlib"
     export LDFLAGS="$LDFLAGS $EMSDK_COMPILE"
 
     local LUANTI_LINKER_FLAG_VAR
@@ -702,7 +944,6 @@ stage_luanti() {
     rm -f "$(stamp_path_for fsroot)" "$(stamp_path_for www)"
   )
 }
-
 stage_mapgen_editor() {
   local ME_DIR="$BUILD_DIR/mapgen_editor"
   local WORLD_DIR="$ME_DIR/world"
@@ -910,12 +1151,14 @@ local function read_file(path)
 end
 
 local function write_file(path, data)
-	local f, err = io.open(path, "wb")
+	local tmp = path .. ".tmp"
+	local f, err = io.open(tmp, "wb")
 	if not f then
 		return false, err
 	end
 	f:write(data)
 	f:close()
+	os.rename(tmp, path)
 	return true
 end
 
@@ -992,7 +1235,6 @@ local function regenerate_world(radius_override)
 		table.insert(centers, { x = 0, y = 16, z = 0 })
 	end
 
-	-- Delete visited/generated mapblocks so DummyMap frees old RAM and clients re-request fresh chunks
 	core.delete_area(
 		{
 			x = chunk_snap_down(visited_min.x),
@@ -1006,7 +1248,6 @@ local function regenerate_world(radius_override)
 		}
 	)
 
-	-- Eagerly emerge a tight region around the player; Luanti streams outer chunks up to viewing_range
 	for _, c in ipairs(centers) do
 		local minp = {
 			x = chunk_snap_down(c.x - emerge_r),
@@ -1166,7 +1407,7 @@ core.register_chatcommand("reload_mapgen", {
 })
 EOF
 
-  # 6. Left-pane iframe target (auto-launches directly into mapgen_world)
+  # 6. Left-pane iframe target (updated for new launcher.js + volume/opfs/memory VFS bridge)
   cat > "$ME_DIR/luanti.html" << 'HTML'
 <!doctype html>
 <html lang="en-us">
@@ -1175,149 +1416,12 @@ EOF
     <meta charset="utf-8">
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
     <title>Luanti Mapgen Viewport</title>
-    <style>
-      * { box-sizing: border-box; }
-      html, body {
-        margin: 0;
-        padding: 0;
-        width: 100%;
-        height: 100%;
-        overflow: hidden;
-        background: radial-gradient(circle at top, #171d26 0%, #0b0e13 70%);
-        color: #e6edf3;
-        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      }
-      #load_screen {
-        width: 100%;
-        height: 100%;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 24px;
-      }
-      .load-card {
-        width: 100%;
-        max-width: 440px;
-        background: rgba(22, 27, 34, 0.92);
-        border: 1px solid #2d3643;
-        border-radius: 10px;
-        padding: 22px 24px;
-        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
-      }
-      .load-header {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        margin-bottom: 14px;
-      }
-      .spinner {
-        width: 22px;
-        height: 22px;
-        border: 3px solid #2b3544;
-        border-top-color: #3b82f6;
-        border-radius: 50%;
-        animation: spin 0.85s linear infinite;
-        flex: 0 0 22px;
-      }
-      @keyframes spin { to { transform: rotate(360deg); } }
-      .load-title {
-        font-size: 16px;
-        font-weight: 700;
-        letter-spacing: 0.01em;
-      }
-      .load-subtitle {
-        font-size: 12px;
-        color: #94a3b8;
-        margin-top: 2px;
-      }
-      .progress-row {
-        display: flex;
-        justify-content: space-between;
-        font-size: 12px;
-        color: #cbd5e1;
-        margin-bottom: 6px;
-      }
-      .progress-track {
-        width: 100%;
-        height: 10px;
-        background: #0f1318;
-        border: 1px solid #28313e;
-        border-radius: 999px;
-        overflow: hidden;
-      }
-      .progress-fill {
-        width: 4%;
-        height: 100%;
-        background: linear-gradient(90deg, #2563eb, #22c55e);
-        transition: width 0.18s ease-out;
-      }
-      .load-hint {
-        margin-top: 10px;
-        font-size: 11px;
-        color: #7d899b;
-        line-height: 1.4;
-      }
-      .log-toggle {
-        margin-top: 12px;
-        background: none;
-        border: 0;
-        padding: 0;
-        color: #60a5fa;
-        font-size: 11px;
-        cursor: pointer;
-      }
-      .log-toggle:hover { text-decoration: underline; }
-      #temporary_console {
-        margin-top: 8px;
-        padding: 8px 10px;
-        background: #0a0d11;
-        border: 1px solid #222a35;
-        border-radius: 6px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 11px;
-        line-height: 1.35;
-        color: #94a3b8;
-        max-height: 140px;
-        overflow-y: auto;
-        display: none;
-      }
-      #temporary_console.open { display: block; }
-      #temporary_console pre {
-        margin: 1px 0;
-        white-space: pre-wrap;
-        word-break: break-word;
-      }
-    </style>
   </head>
-  <body>
-    <div id="load_screen">
-      <div class="load-card">
-        <div class="load-header">
-          <div class="spinner" id="load_spinner"></div>
-          <div>
-            <div class="load-title">Luanti Mapgen Viewport</div>
-            <div class="load-subtitle" id="load_phase">Starting WebAssembly runtime...</div>
-          </div>
-        </div>
-        <div class="progress-row">
-          <span id="load_detail">Initializing...</span>
-          <span id="load_pct">0%</span>
-        </div>
-        <div class="progress-track">
-          <div class="progress-fill" id="load_fill"></div>
-        </div>
-        <div class="load-hint">
-          First run unpacks game assets into browser storage (OPFS). Subsequent reloads reuse the cache and start much faster.
-        </div>
-        <button type="button" class="log-toggle" id="log_toggle">Show startup log</button>
-        <div id="temporary_console" class="console"></div>
-      </div>
-    </div>
-
+  <body style="background-color: black">
     <script type="text/javascript" src="%__RELEASE_UUID__%/launcher.js"></script>
     <script type="text/javascript">
-      // Completely prevent Escape from ever reaching Luanti/SDL2 so the pause menu cannot open.
-      // Browser pointer-lock exit still works natively at the OS/browser level.
+      // Prevent Escape from opening Luanti's in-game pause menu;
+      // browser pointer-lock exit still works natively.
       window.sendEscapeKey = function () {};
       const blockAllEscape = (e) => {
         if (e.code === 'Escape' || e.key === 'Escape' || e.keyCode === 27) {
@@ -1343,142 +1447,223 @@ EOF
         }
       }, true);
 
-      const loadPhase = document.getElementById('load_phase');
-      const loadDetail = document.getElementById('load_detail');
-      const loadPct = document.getElementById('load_pct');
-      const loadFill = document.getElementById('load_fill');
-      const tcon = document.getElementById('temporary_console');
-      const logToggle = document.getElementById('log_toggle');
+      // Async VFS bridge via mapgen_bridge.cpp (runs on a pthread so volume/opfs/memory all work)
+      let bridgeNextId = 1;
+      const bridgePending = new Map();
+      let cwrapRead = null;
+      let cwrapWrite = null;
 
-      logToggle.addEventListener('click', () => {
-        const open = tcon.classList.toggle('open');
-        logToggle.textContent = open ? 'Hide startup log' : 'Show startup log';
+      window.__mapgenBridgeReply = function (id, ok, ptr, len, errPtr) {
+        const entry = bridgePending.get(id);
+        if (!entry) {
+          if (ptr) _free(ptr >>> 0);
+          if (errPtr) _free(errPtr >>> 0);
+          return;
+        }
+        bridgePending.delete(id);
+        if (ok) {
+          let exists = false;
+          let text = null;
+          if (ptr !== 0) {
+            exists = true;
+            const uptr = ptr >>> 0;
+            const copy = HEAPU8.slice(uptr, uptr + len);
+            _free(uptr);
+            text = new TextDecoder().decode(copy);
+          }
+          entry.resolve({ exists, text });
+        } else {
+          const msg = errPtr ? UTF8ToString(errPtr >>> 0) : 'VFS operation failed';
+          if (errPtr) _free(errPtr >>> 0);
+          entry.reject(new Error(msg));
+        }
+      };
+
+      function ensureBridgeReady() {
+        if (mtExited) {
+          throw new Error('Luanti has exited');
+        }
+        if (!mtScheduler.isSet('fsReady')) {
+          throw new Error('Filesystem not mounted yet');
+        }
+        if (!cwrapRead) {
+          cwrapRead = Module.cwrap('mapgen_fs_read', null, ['number', 'string']);
+          cwrapWrite = Module.cwrap('mapgen_fs_write', null, ['number', 'string', 'number', 'number']);
+        }
+      }
+
+      function mapgenFsRead(path) {
+        return new Promise((resolve, reject) => {
+          try {
+            ensureBridgeReady();
+          } catch (err) {
+            reject(err);
+            return;
+          }
+          const id = bridgeNextId++;
+          bridgePending.set(id, { resolve, reject });
+          cwrapRead(id, path);
+        });
+      }
+
+      function mapgenFsWrite(path, text) {
+        return new Promise((resolve, reject) => {
+          try {
+            ensureBridgeReady();
+          } catch (err) {
+            reject(err);
+            return;
+          }
+          const id = bridgeNextId++;
+          const bytes = new TextEncoder().encode(text);
+          const ptr = bytes.length ? _malloc(bytes.length) : 0;
+          if (bytes.length && !ptr) {
+            reject(new Error('Out of WASM memory'));
+            return;
+          }
+          if (bytes.length) {
+            HEAPU8.set(bytes, ptr);
+          }
+          bridgePending.set(id, { resolve, reject });
+          cwrapWrite(id, path, ptr, bytes.length);
+          if (ptr) _free(ptr);
+        });
+      }
+
+      let mapgenBootReady = false;
+      let initialMapgenCode = null;
+
+      window.addEventListener('message', async (e) => {
+        if (!e.data || e.data.type !== 'mapgen-bridge-call') return;
+        const { reqId, op, path, content } = e.data;
+        const reply = (payload) => {
+          if (window.parent) {
+            window.parent.postMessage({ type: 'mapgen-bridge-reply', reqId, ...payload }, '*');
+          }
+        };
+        try {
+          if (op === 'get-initial') {
+            reply({ ok: true, ready: mapgenBootReady, code: initialMapgenCode });
+          } else if (op === 'read') {
+            const result = await mapgenFsRead(path);
+            reply({ ok: true, result });
+          } else if (op === 'write') {
+            await mapgenFsWrite(path, content);
+            reply({ ok: true });
+          } else {
+            reply({ ok: false, error: 'Unknown bridge op: ' + op });
+          }
+        } catch (err) {
+          reply({ ok: false, error: err && err.message ? err.message : String(err) });
+        }
       });
 
-      const MAX_LOG_LINES = 120;
-      function tcon_print(prefix, line) {
-        if (prefix) {
-          for (const child of tcon.childNodes) {
-            if (child.nodeName === 'PRE' && child.innerText.startsWith(prefix)) {
-              child.innerText = prefix + line;
-              return;
-            }
+      // Launcher progress & startup (matches new launcher.js API)
+      const PACK_DESCRIPTIONS = {
+        base: 'Luanti files',
+        certs: 'TLS certificates',
+      };
+      function describeTask(task) {
+        if (task === 'wasm_module') return 'Loading wasm module';
+        const sep = task.indexOf(':');
+        const action = sep < 0 ? task : task.slice(0, sep);
+        const subject = sep < 0 ? '' : task.slice(sep + 1);
+        const pack = PACK_DESCRIPTIONS[subject] || `pack ${subject}`;
+        if (action === 'download') return `Downloading ${pack}`;
+        if (action === 'install') return `Installing ${pack}`;
+        return `Task ${task}`;
+      }
+      const lastPrinted = new Map();
+      function reportProgress(task, progress) {
+        const percent = Math.max(0, Math.min(100, Math.floor(progress * 100)));
+        const last = lastPrinted.get(task);
+        if (last !== undefined) {
+          if (last === 100 && percent < 100) {
+            // restart
+          } else if (percent === last || (percent < 100 && percent < last + 10)) {
+            return;
           }
         }
-        const p = document.createElement('pre');
-        p.innerText = prefix + line;
-        tcon.appendChild(p);
-        while (tcon.childNodes.length > MAX_LOG_LINES) {
-          tcon.removeChild(tcon.firstChild);
-        }
-        tcon.scrollTop = tcon.scrollHeight;
+        lastPrinted.set(task, percent);
+        consolePrint(`${describeTask(task)}: ${percent}%`);
       }
 
-      // Weighted overall progress across wasm -> download -> OPFS unpack -> launch
-      let overallPct = 2;
-      function setProgress(pct, phase, detail) {
-        overallPct = Math.max(overallPct, Math.min(100, Math.round(pct)));
-        loadFill.style.width = overallPct + '%';
-        loadPct.textContent = overallPct + '%';
-        if (phase) loadPhase.textContent = phase;
-        if (detail) loadDetail.textContent = detail;
-      }
+      function startLuanti() {
+        const params = new URLSearchParams(window.location.search);
+        const launchArgs = LuantiArgs.fromQueryString(window.location.search);
 
-      const mtl = new LuantiLauncher();
-      const args = LuantiArgs.fromQueryString(window.location.search);
-      mtl.addPacks(args.packs);
+        const mtl = new LuantiLauncher();
+        mtl.onprogress = reportProgress;
+        mtl.onexit = (status) => {
+          consolePrint(`Luanti exited with status ${status}. Reload to restart.`);
+          showRestartPanel();
+        };
+        mtl.onerror = (msg) => {
+          consolePrint('FATAL ERROR: ' + msg);
+          if (window.parent) {
+            window.parent.postMessage({ type: 'mapgen-luanti-error', error: String(msg) }, '*');
+          }
+        };
 
-      mtl.onprint = (text) => tcon_print('', text);
-      mtl.onprogress = (name, progress) => {
-        const p = Math.max(0, Math.min(1, progress || 0));
-        if (name === 'wasm_module') {
-          setProgress(5 + p * 15, 'Loading WebAssembly engine...', `Engine dependencies (${Math.round(p * 100)}%)`);
-        } else if (name === 'download:base') {
-          setProgress(20 + p * 25, 'Downloading game assets...', `Downloading base.pack (${Math.round(p * 100)}%)`);
-        } else if (name === 'install:base') {
-          setProgress(45 + p * 50, 'Unpacking assets to browser storage...', `Writing files (${Math.round(p * 100)}%) — first run only`);
-        } else if (name === 'download:certs' || name === 'install:certs') {
-          setProgress(95 + p * 3, 'Finalizing certificates...', `${name} (${Math.round(p * 100)}%)`);
-        }
-        tcon_print(`Task ${name} : `, `${Math.round(p * 100)}%`);
-      };
-      mtl.onerror = (err) => {
-        loadPhase.textContent = 'Startup error';
-        loadDetail.textContent = String(err);
-        loadFill.style.background = '#ef4444';
-        tcon.classList.add('open');
-        tcon_print('', 'FATAL ERROR: ' + err);
-      };
-      mtl.onexit = (status) => {
-        tcon_print('', `Luanti exited with status ${status}. Reload to restart.`);
-      };
-
-      mtl.onready = async () => {
-        setProgress(20, 'Checking browser storage...', 'Preparing packs...');
+        const storage = params.get('storage') || 'volume';
         try {
-          if (!mtl.isPersistent() && window.parent) {
-            window.parent.postMessage({ type: 'luanti-no-opfs' }, '*');
-          }
-
-          // Wait for base & certs packs before switching away from the load screen
-          await Promise.all([mtl.addPack('base'), mtl.addPack('certs')]);
-          setProgress(98, 'Launching singlenode world...', 'Configuring mapgen_world...');
-
-          if (mtl.isPersistent() && window.parent && typeof window.parent.__ensureMapgenFile === 'function') {
-            await window.parent.__ensureMapgenFile();
-          }
-
-          let worldPath = '/luanti/worlds/mapgen_world';
-          try {
-            const worlds = await mtl.listWorlds();
-            const found = worlds.find(
-              (w) => w.dir === 'mapgen_world' || w.name === 'mapgen_world' || (w.path && w.path.endsWith('/mapgen_world'))
-            );
-            if (found && found.path) worldPath = found.path;
-          } catch (e) {
-            console.warn('listWorlds fallback:', e);
-          }
-
-          const launchArgs = LuantiArgs.fromQueryString(window.location.search);
-          launchArgs.gameid = 'minetest_game';
-          launchArgs.world = worldPath;
-          launchArgs.name = launchArgs.name || 'builder';
-          launchArgs.go = true;
-
-          // Keep client/emerge queues bounded so WASM stays well under its 1.875 GB heap cap
-          mtl.overrideConf('viewing_range', 65);
-          mtl.overrideConf('max_block_send_distance', 4);
-          mtl.overrideConf('max_block_generate_distance', 4);
-          mtl.overrideConf('client_mapblock_limit', 1000);
-          mtl.overrideConf('emergequeue_limit_total', 48);
-          mtl.overrideConf('emergequeue_limit_diskonly', 12);
-          mtl.overrideConf('emergequeue_limit_generate', 12);
-          mtl.overrideConf('free_move', 'true');
-          mtl.overrideConf('fast_move', 'true');
-          mtl.overrideConf('noclip', 'true');
-
-          mtl.overrideConf('num_emerge_threads', 4);
-          mtl.overrideConf('mg_name', 'singlenode');
-          mtl.overrideConf('creative_mode', 'true');
-          mtl.overrideConf('enable_damage', 'false');
-          mtl.overrideConf('secure.trusted_mods', 'mapgen_edit');
-
-          try {
-            const lang = await mtl.initialLang();
-            mtl.setLang(lang || getDefaultLanguage());
-          } catch (_) {
-            mtl.setLang(getDefaultLanguage());
-          }
-
-          setProgress(100, 'Starting Luanti...', 'Ready');
-          mtl.launch(launchArgs);
+          mtl.setStorage(storage);
         } catch (err) {
-          loadPhase.textContent = 'Auto-launch error';
-          loadDetail.textContent = err && err.message ? err.message : String(err);
-          tcon.classList.add('open');
-          tcon_print('', 'Auto-launch error: ' + (err && err.message ? err.message : err));
+          mtl.failStorage(`${err.message}. Use ?storage=memory, ?storage=opfs or ?storage=volume.`);
+          return;
         }
-      };
+
+        // Seed/read mapgen.lua once /luanti is mounted & packs are queued, before main() runs
+        mtScheduler.addCondition('mapgenReady', async () => {
+          try {
+            const path = '/luanti/worlds/mapgen_world/mapgen.lua';
+            const res = await mapgenFsRead(path);
+            if (res.exists && res.text && res.text.trim().length > 0) {
+              initialMapgenCode = res.text;
+            } else if (window.parent && typeof window.parent.__starterMapgenCode === 'string') {
+              initialMapgenCode = window.parent.__starterMapgenCode;
+              await mapgenFsWrite(path, initialMapgenCode);
+            }
+          } catch (err) {
+            console.warn('mapgenReady fallback:', err);
+          }
+          mapgenBootReady = true;
+          if (window.parent) {
+            window.parent.postMessage({ type: 'mapgen-fs-ready', code: initialMapgenCode }, '*');
+          }
+          mtScheduler.setCondition('mapgenReady');
+        }, ['fsReady', 'installed:base', 'installed:certs']);
+        mtScheduler.addDep('main_called', 'mapgenReady');
+
+        // IMPORTANT: Leave gameid empty so launcher.js doesn't try to fetch packs/minetest_game.pack;
+        // minetest_game is already in base.pack and set in worlds/mapgen_world/world.mt.
+        launchArgs.gameid = '';
+        launchArgs.world = '/luanti/worlds/mapgen_world';
+        launchArgs.name = launchArgs.name || 'builder';
+        launchArgs.go = true;
+
+        mtl.overrideConf('default_game', 'minetest_game');
+        mtl.overrideConf('viewing_range', 65);
+        mtl.overrideConf('max_block_send_distance', 4);
+        mtl.overrideConf('max_block_generate_distance', 4);
+        mtl.overrideConf('client_mapblock_limit', 1000);
+        mtl.overrideConf('emergequeue_limit_total', 48);
+        mtl.overrideConf('emergequeue_limit_diskonly', 12);
+        mtl.overrideConf('emergequeue_limit_generate', 12);
+        mtl.overrideConf('free_move', 'true');
+        mtl.overrideConf('fast_move', 'true');
+        mtl.overrideConf('noclip', 'true');
+        mtl.overrideConf('num_emerge_threads', 4);
+        mtl.overrideConf('mg_name', 'singlenode');
+        mtl.overrideConf('creative_mode', 'true');
+        mtl.overrideConf('enable_damage', 'false');
+        mtl.overrideConf('secure.trusted_mods', 'mapgen_edit');
+
+        mtl.setLang(getDefaultLanguage(), params.has('lang'));
+        mtl.launch(launchArgs);
+      }
+
+      startLuanti();
     </script>
   </body>
 </html>
@@ -1683,7 +1868,7 @@ HTML
       <div id="divider" title="Drag to resize"></div>
       <div id="right-pane">
         <div id="toolbar">
-          <button id="btn-save" class="btn btn-primary" title="Save mapgen.lua and regenerate (Ctrl+S)">Save &amp; Reload</button>
+          <button id="btn-save" class="btn btn-primary" disabled title="Save mapgen.lua and regenerate (Ctrl+S)">Save &amp; Reload</button>
           <button id="btn-revert" class="btn btn-warn" disabled title="Revert to previous working mapgen">Revert Last Working</button>
           <button class="btn preset-btn" data-preset="waterworld">Waterworld Example</button>
           <button class="btn preset-btn" data-preset="lavaworld">Lavaworld Example</button>
@@ -1785,7 +1970,6 @@ core.register_on_generated(function(vm, minp, maxp, blockseed)
 \t\t\tlocal atoll = math.sin(x * 0.08 + 1.2) + math.cos(z * 0.08 - 0.7)
 \t\t\tlocal floor_y = math.floor(-6 + 10 * wave + 5 * atoll)
 
-\t\t\t-- Occasional glass & meselamp ocean domes
 \t\t\tlocal dx = (x % 48) - 24
 \t\t\tlocal dz = (z % 48) - 24
 \t\t\tlocal dome_r2 = dx * dx + dz * dz
@@ -1967,6 +2151,13 @@ end)
         }
       };
 
+      window.__starterMapgenCode = PRESETS.starter.code;
+
+      const WORLD_DIR = '/luanti/worlds/mapgen_world';
+      const MAPGEN_PATH = `${WORLD_DIR}/mapgen.lua`;
+      const NONCE_PATH = `${WORLD_DIR}/mapgen_nonce.txt`;
+      const STATUS_PATH = `${WORLD_DIR}/mapgen_status.json`;
+
       const HISTORY_KEY = 'luanti_mapgen_working_history_v1';
       const MAX_HISTORY = 50;
 
@@ -1985,38 +2176,93 @@ end)
       let activeHash = null;
       let pendingSave = null; // { hash, nonce, code, label }
       let saveCounter = 0;
+      let fsReady = false;
+      let editorDirty = false;
+      let pollingStarted = false;
+      let bootCodeFromLuanti = null;
+
+      let bridgeReqSeq = 1;
+      const bridgeCalls = new Map();
+
+      function bridgeCall(op, payload = {}) {
+        return new Promise((resolve, reject) => {
+          if (!luantiFrame.contentWindow) {
+            reject(new Error('Luanti iframe not ready'));
+            return;
+          }
+          const reqId = bridgeReqSeq++;
+          const timer = setTimeout(() => {
+            bridgeCalls.delete(reqId);
+            reject(new Error('Timed out waiting for Luanti VFS (' + op + ')'));
+          }, 15000);
+          bridgeCalls.set(reqId, { resolve, reject, timer });
+          luantiFrame.contentWindow.postMessage({
+            type: 'mapgen-bridge-call',
+            reqId,
+            op,
+            ...payload,
+          }, '*');
+        });
+      }
+
+      function onLuantiFsReady(code) {
+        fsReady = true;
+        btnSave.disabled = false;
+        if (typeof code === 'string' && code.length > 0) {
+          bootCodeFromLuanti = code;
+          if (editor && !editorDirty) {
+            if (editor.getValue() !== code) {
+              editor.setValue(code);
+              editorDirty = false;
+            }
+            const h = codeHash(code);
+            pendingSave = { hash: h, nonce: 'init', code, label: 'Initial' };
+            if (workingHistory.length === 0) {
+              pushWorkingVersion(code, h, 'Initial', 1);
+            } else {
+              activeHash = h;
+              renderHistory();
+            }
+          }
+        }
+        if (!pollingStarted) {
+          pollingStarted = true;
+          pollStatus();
+        }
+      }
 
       window.addEventListener('message', (e) => {
         if (!e.data) return;
-        if (e.data.type === 'mapgen-trigger-save') {
-          if (editor) saveMapgen(editor.getValue(), 'Manual Save');
+        if (e.data.type === 'mapgen-bridge-reply') {
+          const pending = bridgeCalls.get(e.data.reqId);
+          if (!pending) return;
+          bridgeCalls.delete(e.data.reqId);
+          clearTimeout(pending.timer);
+          if (e.data.ok) {
+            pending.resolve(e.data);
+          } else {
+            pending.reject(new Error(e.data.error || 'Bridge error'));
+          }
           return;
         }
-        if (e.data.type === 'luanti-no-opfs') {
-          setStatus('err', 'OPFS Inactive');
-          errorBanner.style.display = 'block';
-          errorBanner.innerHTML = '';
-          const msg = document.createTextNode(
-            'Luanti launched in memory-only mode (live mapgen.lua sync requires OPFS). '
-          );
-          const btn = document.createElement('button');
-          btn.className = 'btn btn-primary';
-          btn.style.marginLeft = '8px';
-          btn.textContent = 'Reload with ?storage=auto';
-          btn.onclick = () => {
-            const p = new URLSearchParams(window.location.search);
-            p.set('storage', 'auto');
-            window.location.search = p.toString();
-          };
-          errorBanner.appendChild(msg);
-          errorBanner.appendChild(btn);
+        if (e.data.type === 'mapgen-fs-ready') {
+          onLuantiFsReady(e.data.code);
+          return;
+        }
+        if (e.data.type === 'mapgen-luanti-error') {
+          setStatus('err', 'Luanti Error');
+          showError(e.data.error || 'Failed to start Luanti');
+          return;
+        }
+        if (e.data.type === 'mapgen-trigger-save') {
+          if (editor && fsReady) saveMapgen(editor.getValue(), 'Manual Save');
         }
       });
 
       window.addEventListener('keydown', (e) => {
         if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyS') {
           e.preventDefault();
-          if (editor) saveMapgen(editor.getValue(), 'Manual Save');
+          if (editor && fsReady) saveMapgen(editor.getValue(), 'Manual Save');
         }
       }, true);
 
@@ -2090,7 +2336,7 @@ end)
 
       function renderHistory() {
         historyCount.textContent = String(workingHistory.length);
-        btnRevert.disabled = workingHistory.length < 2;
+        btnRevert.disabled = workingHistory.length < 2 || !fsReady;
         historyList.innerHTML = '';
 
         workingHistory.forEach((item, idx) => {
@@ -2115,7 +2361,7 @@ end)
           el.appendChild(meta);
           el.appendChild(prev);
           el.addEventListener('click', () => {
-            if (!editor) return;
+            if (!editor || !fsReady) return;
             editor.setValue(item.code);
             saveMapgen(item.code, `Restore (${item.label})`);
           });
@@ -2123,103 +2369,56 @@ end)
         });
       }
 
-      async function getWorldDir() {
-        if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
-          throw new Error('OPFS (navigator.storage.getDirectory) is not available in this browser');
-        }
-        const root = await navigator.storage.getDirectory();
-        const luantiDir = await root.getDirectoryHandle('luanti', { create: true });
-        const worldsDir = await luantiDir.getDirectoryHandle('worlds', { create: true });
-        return await worldsDir.getDirectoryHandle('mapgen_world', { create: true });
-      }
-
-      async function writeOpfsFileWithRetry(dirHandle, name, content) {
-        const fh = await dirHandle.getFileHandle(name, { create: true });
-        let lastErr = null;
-        for (let attempt = 0; attempt < 15; attempt++) {
-          try {
-            const writable = await fh.createWritable({ keepExistingData: false });
-            await writable.write(content);
-            await writable.close();
-            return;
-          } catch (err) {
-            lastErr = err;
-            await new Promise((r) => setTimeout(r, 30));
-          }
-        }
-        throw lastErr || new Error('Failed writing ' + name);
-      }
-
-      async function readOpfsText(dirHandle, name) {
-        try {
-          const fh = await dirHandle.getFileHandle(name, { create: false });
-          const file = await fh.getFile();
-          return await file.text();
-        } catch (_) {
-          return null;
-        }
-      }
-
-      // Called by luanti.html before launching Luanti
-      window.__ensureMapgenFile = async function () {
-        const dir = await getWorldDir();
-        const existing = await readOpfsText(dir, 'mapgen.lua');
-        if (existing && existing.trim().length > 0) {
-          return existing;
-        }
-        const starter = PRESETS.starter.code;
-        await writeOpfsFileWithRetry(dir, 'mapgen.lua', starter);
-        return starter;
-      };
-
       async function saveMapgen(code, label) {
+        if (!fsReady) return;
         const hash = codeHash(code);
         const nonce = `${++saveCounter}:${Date.now()}`;
         pendingSave = { hash, nonce, code, label: label || 'Manual Save' };
         setStatus('busy', 'Saving & compiling...');
         try {
-          const dir = await getWorldDir();
-          await writeOpfsFileWithRetry(dir, 'mapgen.lua', code);
-          await writeOpfsFileWithRetry(dir, 'mapgen_nonce.txt', nonce);
+          await bridgeCall('write', { path: MAPGEN_PATH, content: code });
+          await bridgeCall('write', { path: NONCE_PATH, content: nonce });
         } catch (err) {
-          setStatus('err', 'OPFS write failed');
-          showError('Failed to write mapgen.lua to OPFS: ' + (err.message || err));
+          setStatus('err', 'Save failed');
+          showError('Failed to write mapgen.lua: ' + (err.message || err));
         }
       }
 
-      // Poll mapgen_status.json written by Luanti's mapgen_edit mod
+      // Poll mapgen_status.json written by Luanti's mapgen_edit mod via VFS bridge
       let lastSeenStatusKey = '';
       async function pollStatus() {
-        try {
-          const dir = await getWorldDir();
-          const raw = await readOpfsText(dir, 'mapgen_status.json');
-          if (raw) {
-            const st = JSON.parse(raw);
-            const key = `${st.version}|${st.hash}|${st.nonce || ''}|${st.ok}|${st.error || ''}`;
-            if (key !== lastSeenStatusKey) {
-              lastSeenStatusKey = key;
-              if (st.ok) {
-                showError(null);
-                setStatus('ok', `Active v${st.version}`);
-                if (pendingSave && pendingSave.hash === st.hash) {
-                  pushWorkingVersion(pendingSave.code, st.hash, pendingSave.label, st.version);
-                  pendingSave = null;
-                } else if (workingHistory.length === 0 && editor) {
-                  const cur = editor.getValue();
-                  if (codeHash(cur) === st.hash) {
-                    pushWorkingVersion(cur, st.hash, 'Initial', st.version);
+        if (fsReady) {
+          try {
+            const resp = await bridgeCall('read', { path: STATUS_PATH });
+            const raw = resp && resp.result && resp.result.exists ? resp.result.text : null;
+            if (raw) {
+              const st = JSON.parse(raw);
+              const key = `${st.version}|${st.hash}|${st.nonce || ''}|${st.ok}|${st.error || ''}`;
+              if (key !== lastSeenStatusKey) {
+                lastSeenStatusKey = key;
+                if (st.ok) {
+                  showError(null);
+                  setStatus('ok', `Active v${st.version}`);
+                  if (pendingSave && pendingSave.hash === st.hash) {
+                    pushWorkingVersion(pendingSave.code, st.hash, pendingSave.label, st.version);
+                    pendingSave = null;
+                  } else if (workingHistory.length === 0 && editor) {
+                    const cur = editor.getValue();
+                    if (codeHash(cur) === st.hash) {
+                      pushWorkingVersion(cur, st.hash, 'Initial', st.version);
+                    }
                   }
-                }
-              } else {
-                setStatus('err', 'Compile/Runtime Error');
-                showError(st.error || 'Unknown mapgen error');
-                if (pendingSave && pendingSave.hash === st.hash) {
-                  pendingSave = null;
+                } else {
+                  setStatus('err', 'Compile/Runtime Error');
+                  showError(st.error || 'Unknown mapgen error');
+                  if (pendingSave && pendingSave.hash === st.hash) {
+                    pendingSave = null;
+                  }
                 }
               }
             }
-          }
-        } catch (_) {}
+          } catch (_) {}
+        }
         setTimeout(pollStatus, 250);
       }
 
@@ -2249,12 +2448,12 @@ end)
 
       // Buttons
       btnSave.addEventListener('click', () => {
-        if (!editor) return;
+        if (!editor || !fsReady) return;
         saveMapgen(editor.getValue(), 'Manual Save');
       });
 
       btnRevert.addEventListener('click', () => {
-        if (!editor || workingHistory.length < 2) return;
+        if (!editor || !fsReady || workingHistory.length < 2) return;
         const target = workingHistory.find((h) => h.hash !== activeHash) || workingHistory[1];
         if (!target) return;
         editor.setValue(target.code);
@@ -2264,7 +2463,7 @@ end)
       document.querySelectorAll('.preset-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
           const preset = PRESETS[btn.dataset.preset];
-          if (!preset || !editor) return;
+          if (!preset || !editor || !fsReady) return;
           if (!window.confirm(`Overwrite current mapgen.lua with "${preset.label}"?`)) {
             return;
           }
@@ -2277,12 +2476,15 @@ end)
       loadHistory();
       require.config({ paths: { vs: '%__RELEASE_UUID__%/monaco/vs' } });
       require(['vs/editor/editor.main'], async () => {
-        let initialCode = PRESETS.starter.code;
-        try {
-          initialCode = await window.__ensureMapgenFile();
-        } catch (err) {
-          setStatus('err', 'OPFS unavailable');
-          showError(err.message || String(err));
+        let initialCode = bootCodeFromLuanti || PRESETS.starter.code;
+        if (!bootCodeFromLuanti) {
+          try {
+            const initResp = await bridgeCall('get-initial');
+            if (initResp && initResp.ready) {
+              if (initResp.code) initialCode = initResp.code;
+              onLuantiFsReady(initResp.code);
+            }
+          } catch (_) {}
         }
 
         editor = monaco.editor.create(document.getElementById('monaco-container'), {
@@ -2296,8 +2498,12 @@ end)
           insertSpaces: false,
         });
 
+        editor.onDidChangeModelContent(() => {
+          editorDirty = true;
+        });
+
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-          saveMapgen(editor.getValue(), 'Manual Save');
+          if (fsReady) saveMapgen(editor.getValue(), 'Manual Save');
         });
 
         const initHash = codeHash(initialCode);
@@ -2309,8 +2515,9 @@ end)
           renderHistory();
         }
 
-        setStatus('busy', 'Waiting for Luanti...');
-        pollStatus();
+        if (!fsReady) {
+          setStatus('busy', 'Waiting for Luanti...');
+        }
       });
     </script>
   </body>
@@ -2479,6 +2686,7 @@ stage_www() {
   apply_substitutions htaccess_release      "$RELEASE_DIR/.htaccess"
   apply_substitutions launcher.js           "$RELEASE_DIR/launcher.js"
   apply_substitutions worker.js             "$RELEASE_DIR/worker.js"
+  apply_substitutions volworker.js          "$RELEASE_DIR/volworker.js"
   apply_substitutions lockworker.js         "$RELEASE_DIR/lockworker.js"
   apply_substitutions htaccess_packs        "$PACKS_DIR/.htaccess"
 
