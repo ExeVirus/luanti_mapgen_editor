@@ -2688,7 +2688,6 @@ stage_www() {
   apply_substitutions worker.js             "$RELEASE_DIR/worker.js"
   apply_substitutions volworker.js          "$RELEASE_DIR/volworker.js"
   apply_substitutions lockworker.js         "$RELEASE_DIR/lockworker.js"
-  apply_substitutions htaccess_packs        "$PACKS_DIR/.htaccess"
 
   sed "s/%__RELEASE_UUID__%/$RELEASE_UUID/g" "$BUILD_DIR/mapgen_editor/index.html"  > "$WWW_DIR/index.html"
   sed "s/%__RELEASE_UUID__%/$RELEASE_UUID/g" "$BUILD_DIR/mapgen_editor/luanti.html" > "$WWW_DIR/luanti.html"
