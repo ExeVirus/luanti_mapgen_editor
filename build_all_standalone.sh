@@ -412,7 +412,6 @@ stage_emsdk() {
       emsdk_openat.patch \
       emsdk_libegl.patch \
       emsdk_jspi.patch \
-      emsdk_wasmfs_opfs.patch \
       emsdk_wasmfs_opfs_subdir.patch
     do
       patch -p1 < "$BASE_DIR/$p"
