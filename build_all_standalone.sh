@@ -1423,6 +1423,11 @@ EOF
       // Prevent Escape from opening Luanti's in-game pause menu;
       // browser pointer-lock exit still works natively.
       window.sendEscapeKey = function () {};
+
+      // Suppress the first-load "New here? The settings menu lives up here." coach mark
+      window.coachMarkShow = function () {};
+      try { localStorage.setItem('luanti_coach_mark_done', '1'); } catch (_) {}
+
       const blockAllEscape = (e) => {
         if (e.code === 'Escape' || e.key === 'Escape' || e.keyCode === 27) {
           e.preventDefault();
